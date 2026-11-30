@@ -234,6 +234,65 @@ function hashFamilyPin(pin) {
   return crypto.createHash("sha256").update(String(pin || "")).digest("hex");
 }
 
+// BEGIN TIZAPP STAFF PRACTICE
+
+const staffPracticeRoles = [
+  "teacher",
+  "manager",
+  "big_admin",
+];
+
+function isStaffPracticeTopic(topic) {
+  return typeof topic === "string" &&
+    /^Y1 (Verbos|Instrucciones)/i.test(topic.trim());
+}
+
+function createStaffPracticeToken(payload, signingKey) {
+  return jwt.sign(
+    {
+      purpose: "staff-practice",
+      role: payload.role,
+      staffAccountId: payload.staffAccountId,
+    },
+    signingKey,
+    {
+      algorithm: "HS256",
+      issuer: "tizapp-coach-backend",
+      audience: "tizapp-staff-practice",
+      subject: payload.staffAccountId,
+      expiresIn: "15m",
+    }
+  );
+}
+
+function validateStaffPracticeToken(token, signingKey) {
+  if (!signingKey || typeof token !== "string" || !token) {
+    return false;
+  }
+
+  try {
+    const payload = jwt.verify(token, signingKey, {
+      issuer: "tizapp-coach-backend",
+      audience: "tizapp-staff-practice",
+      algorithms: ["HS256"],
+    });
+
+    return (
+      typeof payload === "object" &&
+      payload.purpose === "staff-practice" &&
+      staffPracticeRoles.includes(payload.role) &&
+      typeof payload.staffAccountId === "string" &&
+      !!payload.staffAccountId &&
+      payload.sub === payload.staffAccountId &&
+      Number.isFinite(payload.exp)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// END TIZAPP STAFF PRACTICE
+
 async function logCoachAccessAttempt({ pin, allowed, reason, row }) {
   if (!pool) return;
 
@@ -654,6 +713,10 @@ const server = http.createServer(async (req, res) => {
 
       return json(res, 200, {
         ok: true,
+        staffPracticeToken: createStaffPracticeToken(
+          payload,
+          launchSecret
+        ),
         student: {
           id: payload.staffAccountId,
           firstName: payload.fullName || "",
@@ -1148,6 +1211,23 @@ wss.on("connection", (ws) => {
       }
 
       if (msg.type === "startSession") {
+        if (isStaffPracticeTopic(msg.topic)) {
+          const signingKey =
+            process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim();
+
+          if (!validateStaffPracticeToken(
+            msg.staffPracticeToken,
+            signingKey
+          )) {
+            if (ws.readyState === ws.OPEN) {
+              ws.send(JSON.stringify({
+                type: "staffPracticeDenied",
+              }));
+            }
+            return;
+          }
+        }
+
         topic = msg.topic || "Frases de la semana";
         items =
           Array.isArray(msg.items) && msg.items.length > 0
