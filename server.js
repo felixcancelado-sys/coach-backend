@@ -59,6 +59,47 @@ async function initCoachAccessLogsTable() {
     return;
   }
 
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS coach_practice_sessions (
+        id TEXT PRIMARY KEY,
+        tizapp_student_id TEXT NOT NULL,
+        started_at TIMESTAMPTZ NOT NULL,
+        practiced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_coach_practice_student_date
+        ON coach_practice_sessions (
+          tizapp_student_id,
+          practiced_at DESC
+        );
+    `);
+
+    console.log("coach_practice_sessions table ready");
+  } catch {
+    console.error("Practice tracking storage unavailable");
+  }
+
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS coach_sso_accesses (
+        id TEXT PRIMARY KEY,
+        tizapp_student_id TEXT NOT NULL,
+        accessed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_coach_sso_student_date
+        ON coach_sso_accesses (
+          tizapp_student_id,
+          accessed_at DESC
+        );
+    `);
+
+    console.log("coach_sso_accesses table ready");
+  } catch {
+    console.error("SSO access storage unavailable");
+  }
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS coach_access_logs (
       id TEXT PRIMARY KEY,
@@ -292,6 +333,484 @@ function validateStaffPracticeToken(token, signingKey) {
 }
 
 // END TIZAPP STAFF PRACTICE
+
+// BEGIN TIZAPP STUDENT PRACTICE
+
+function createStudentPracticeToken(payload, signingKey) {
+  if (
+    payload.role !== "student" ||
+    typeof payload.studentId !== "string" ||
+    !payload.studentId ||
+    payload.sub !== payload.studentId
+  ) {
+    return null;
+  }
+
+  return jwt.sign(
+    {
+      purpose: "student-practice",
+      role: "student",
+      tizappStudentId: payload.studentId,
+    },
+    signingKey,
+    {
+      algorithm: "HS256",
+      issuer: "tizapp-coach-backend",
+      audience: "tizapp-student-practice",
+      subject: payload.studentId,
+      expiresIn: "15m",
+    }
+  );
+}
+
+function validateStudentPracticeToken(
+  token,
+  signingKey,
+  allowExpiredProof = false
+) {
+  if (!signingKey || typeof token !== "string" || !token) {
+    return null;
+  }
+
+  try {
+    const payload = jwt.verify(token, signingKey, {
+      issuer: "tizapp-coach-backend",
+      audience: "tizapp-student-practice",
+      algorithms: ["HS256"],
+      ignoreExpiration: allowExpiredProof === true,
+    });
+
+    if (
+      typeof payload !== "object" ||
+      payload.purpose !== "student-practice" ||
+      payload.role !== "student" ||
+      typeof payload.tizappStudentId !== "string" ||
+      !payload.tizappStudentId ||
+      payload.sub !== payload.tizappStudentId ||
+      !Number.isFinite(payload.exp)
+    ) {
+      return null;
+    }
+
+    return payload.tizappStudentId;
+  } catch {
+    return null;
+  }
+}
+
+// END TIZAPP STUDENT PRACTICE
+
+const COACH_PROGRESS_CORE_URL = (
+  process.env.TIZAPP_PROGRESS_CORE_URL?.trim() ||
+  "https://felixcancelado-sys-tizapp-enrollment-core-production.up.railway.app"
+).replace(/\/+$/, "");
+
+const COACH_PROGRESS_TIMEZONE =
+  process.env.COACH_PROGRESS_TIMEZONE?.trim() ||
+  "America/Bogota";
+
+async function callCoachProgressCore(operation, body) {
+  try {
+    const response = await fetch(
+      `${COACH_PROGRESS_CORE_URL}/auth/staff/progress/${operation}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
+        redirect: "error",
+      }
+    );
+
+    if (
+      response.status === 401 ||
+      response.status === 403
+    ) {
+      return {
+        status: 403,
+        payload: {
+          ok: false,
+          error: "Acceso denegado o sesion vencida.",
+        },
+      };
+    }
+
+    if (!response.ok) {
+      return {
+        status: 502,
+        payload: {
+          ok: false,
+          error: "Error consultando Enrollment Core.",
+        },
+      };
+    }
+
+    return {
+      status: 200,
+      payload: await response.json(),
+    };
+  } catch {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        error: "Servicio institucional no disponible.",
+      },
+    };
+  }
+}
+
+async function getCoachStaffProgress(progressToken, scope) {
+  if (
+    typeof progressToken !== "string" ||
+    !progressToken
+  ) {
+    return {
+      status: 403,
+      payload: {
+        ok: false,
+        error: "Credencial requerida.",
+      },
+    };
+  }
+
+  if (
+    !scope ||
+    !["institutionId", "academicYearId", "gradeId"]
+      .every(key =>
+        typeof scope[key] === "string" &&
+        scope[key].length > 0
+      )
+  ) {
+    return {
+      status: 400,
+      payload: {
+        ok: false,
+        error: "Salon requerido.",
+      },
+    };
+  }
+
+  const authorization = await callCoachProgressCore(
+    "scope",
+    {
+      progressToken,
+      scope: {
+        institutionId: scope.institutionId,
+        academicYearId: scope.academicYearId,
+        gradeId: scope.gradeId,
+      },
+    }
+  );
+
+  if (authorization.status !== 200) {
+    return authorization;
+  }
+
+  const classroom = authorization.payload?.classroom;
+  const students = authorization.payload?.students;
+
+  if (
+    !classroom ||
+    classroom.institutionId !== scope.institutionId ||
+    classroom.academicYearId !== scope.academicYearId ||
+    classroom.gradeId !== scope.gradeId ||
+    classroom.academicYear?.year !== 2027 ||
+    typeof classroom.institution?.name !== "string" ||
+    typeof classroom.grade?.displayName !== "string" ||
+    !Array.isArray(students) ||
+    !students.every(student =>
+      student &&
+      typeof student.id === "string" &&
+      student.id.length > 0 &&
+      typeof student.firstName === "string" &&
+      typeof student.lastName === "string"
+    )
+  ) {
+    return {
+      status: 502,
+      payload: {
+        ok: false,
+        error: "Respuesta institucional invalida.",
+      },
+    };
+  }
+
+  if (!pool) {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        error: "Registros de progreso no disponibles.",
+      },
+    };
+  }
+
+  const ids = [...new Set(
+    students.map(student => student.id)
+  )];
+
+  const dailyLimit = 3;
+
+  try {
+    const result = await pool.query(`
+      WITH day_boundary AS (
+        SELECT (
+          date_trunc(
+            'day',
+            NOW() AT TIME ZONE $2::text
+          ) AT TIME ZONE $2::text
+        ) AS day_start
+      ),
+
+      accesses AS (
+        SELECT
+          tizapp_student_id,
+          COUNT(*)::int AS total_accesses,
+          MAX(accessed_at) AS last_entry_at,
+          COUNT(*) FILTER (
+            WHERE accessed_at >= day_start
+          )::int AS accesses_today
+        FROM coach_sso_accesses
+        CROSS JOIN day_boundary
+        WHERE tizapp_student_id = ANY($1::text[])
+        GROUP BY tizapp_student_id
+      ),
+
+      practices AS (
+        SELECT
+          tizapp_student_id,
+          COUNT(*)::int AS total_practices,
+          MAX(practiced_at) AS last_practice_at,
+          COUNT(*) FILTER (
+            WHERE practiced_at >= day_start
+          )::int AS sessions_today
+        FROM coach_practice_sessions
+        CROSS JOIN day_boundary
+        WHERE tizapp_student_id = ANY($1::text[])
+        GROUP BY tizapp_student_id
+      )
+
+      SELECT
+        authorized.student_id,
+        COALESCE(a.total_accesses, 0) AS total_accesses,
+        COALESCE(a.accesses_today, 0) AS accesses_today,
+        a.last_entry_at,
+        COALESCE(p.total_practices, 0) AS total_practices,
+        COALESCE(p.sessions_today, 0) AS sessions_today,
+        p.last_practice_at
+
+      FROM unnest($1::text[]) AS authorized(student_id)
+
+      LEFT JOIN accesses a
+        ON a.tizapp_student_id = authorized.student_id
+
+      LEFT JOIN practices p
+        ON p.tizapp_student_id = authorized.student_id
+    `, [
+      ids,
+      COACH_PROGRESS_TIMEZONE,
+    ]);
+
+    const metrics = new Map(
+      result.rows.map(row => [row.student_id, row])
+    );
+
+    const rows = students.map(student => {
+      const row = metrics.get(student.id) || {};
+
+      const sessionsToday =
+        Number(row.sessions_today || 0);
+
+      return {
+        studentId: student.id,
+        studentName:
+          `${student.firstName} ${student.lastName}`.trim(),
+
+        institution: {
+          name: classroom.institution.name,
+        },
+
+        grade: {
+          name: classroom.grade.displayName,
+        },
+
+        lastEntryAt: row.last_entry_at || null,
+        lastPracticeAt: row.last_practice_at || null,
+
+        accessesToday:
+          Number(row.accesses_today || 0),
+
+        sessionsToday,
+        dailyLimit,
+
+        completedDailySessions:
+          sessionsToday >= dailyLimit,
+
+        totalAccesses:
+          Number(row.total_accesses || 0),
+
+        totalPractices:
+          Number(row.total_practices || 0),
+
+        usageRank: 0,
+      };
+    });
+
+    rows.sort((a, b) =>
+      b.totalPractices - a.totalPractices ||
+      a.studentName.localeCompare(b.studentName)
+    );
+
+    let rank = 0;
+    let previousTotal = -1;
+
+    rows.forEach((row, index) => {
+      if (row.totalPractices !== previousTotal) {
+        rank = index + 1;
+        previousTotal = row.totalPractices;
+      }
+
+      row.usageRank =
+        row.totalPractices > 0 ? rank : 0;
+    });
+
+    const lastEntryAt = rows
+      .map(row => row.lastEntryAt)
+      .filter(Boolean)
+      .sort((a, b) =>
+        new Date(b).getTime() - new Date(a).getTime()
+      )[0] || null;
+
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        source: "TIZAPP_2027",
+        academicYear: 2027,
+        timezone: COACH_PROGRESS_TIMEZONE,
+        generatedAt: new Date().toISOString(),
+
+        institution: classroom.institution.name,
+        group: classroom.grade.displayName,
+
+        summary: {
+          totalStudents: rows.length,
+
+          activeToday: rows.filter(
+            row => row.accessesToday > 0
+          ).length,
+
+          practicedToday: rows.filter(
+            row => row.sessionsToday > 0
+          ).length,
+
+          completedThreeSessionsToday: rows.filter(
+            row => row.completedDailySessions
+          ).length,
+
+          totalPractices: rows.reduce(
+            (sum, row) => sum + row.totalPractices,
+            0
+          ),
+
+          lastEntryAt,
+        },
+
+        students: rows,
+      },
+    };
+  } catch {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        error: "No pudimos consultar los registros.",
+      },
+    };
+  }
+}
+
+async function recordStudentSsoAccess(payload) {
+  if (
+    !pool ||
+    payload.role !== "student" ||
+    typeof payload.studentId !== "string" ||
+    !payload.studentId ||
+    payload.sub !== payload.studentId
+  ) {
+    return;
+  }
+
+  try {
+    const accessId = crypto
+      .createHash("sha256")
+      .update(JSON.stringify(payload))
+      .digest("hex");
+
+    await pool.query(
+      `
+        INSERT INTO coach_sso_accesses (
+          id,
+          tizapp_student_id,
+          accessed_at
+        )
+        VALUES ($1, $2, NOW())
+        ON CONFLICT (id) DO NOTHING
+      `,
+      [
+        accessId,
+        payload.studentId,
+      ]
+    );
+  } catch {
+    console.error("SSO access tracking failed");
+  }
+}
+
+async function recordStudentPractice(practice) {
+  if (
+    !pool ||
+    !practice ||
+    !practice.studentId ||
+    !practice.receivedAudio ||
+    practice.recorded ||
+    practice.writing
+  ) {
+    return;
+  }
+
+  practice.writing = true;
+
+  try {
+    await pool.query(
+      `
+        INSERT INTO coach_practice_sessions (
+          id,
+          tizapp_student_id,
+          started_at,
+          practiced_at
+        )
+        VALUES ($1, $2, $3, NOW())
+        ON CONFLICT (id) DO NOTHING
+      `,
+      [
+        practice.id,
+        practice.studentId,
+        practice.startedAt,
+      ]
+    );
+
+    practice.recorded = true;
+  } catch {
+    console.error("Practice tracking write failed");
+  } finally {
+    practice.writing = false;
+  }
+}
 
 async function logCoachAccessAttempt({ pin, allowed, reason, row }) {
   if (!pool) return;
@@ -609,7 +1128,17 @@ const server = http.createServer(async (req, res) => {
        TIZAPP SSO / MY COACH
        ========================= */
 
-    if (req.method === "POST" && url.pathname === "/tizapp/sso") {
+    if (
+      req.method === "POST" &&
+      (
+        url.pathname === "/tizapp/sso" ||
+        url.pathname === "/tizapp/sso/renew-practice"
+      )
+    ) {
+      res.setHeader("Cache-Control", "no-store");
+
+      const renewPractice =
+        url.pathname === "/tizapp/sso/renew-practice";
       const launchSecret = process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim();
 
       if (!launchSecret) {
@@ -672,6 +1201,28 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      if (renewPractice) {
+        const previousStudentId =
+          validateStudentPracticeToken(
+            body?.previousPracticeToken,
+            launchSecret,
+            true
+          );
+
+        if (
+          payload.role !== "student" ||
+          !Number.isFinite(payload.exp) ||
+          !previousStudentId ||
+          previousStudentId !== payload.studentId ||
+          body?.expectedStudentId !== payload.studentId
+        ) {
+          return json(res, 403, {
+            ok: false,
+            message: "No se pudo renovar la credencial del estudiante.",
+          });
+        }
+      }
+
       if (payload.role === "student") {
         if (
           !payload.studentId ||
@@ -683,8 +1234,17 @@ const server = http.createServer(async (req, res) => {
           });
         }
 
+        if (!renewPractice) {
+          void recordStudentSsoAccess(payload);
+        }
+
         return json(res, 200, {
           ok: true,
+          studentPracticeExpiresInSeconds: 900,
+          studentPracticeToken: createStudentPracticeToken(
+            payload,
+            launchSecret
+          ),
           student: {
             id: payload.studentId,
             firstName: payload.firstName || "",
@@ -733,6 +1293,74 @@ const server = http.createServer(async (req, res) => {
     /* =========================
        COACH ACCESS / MY BOOK PIN
        ========================= */
+
+    if (
+      req.method === "POST" &&
+      url.pathname === "/coach/staff/progress/session"
+    ) {
+      res.setHeader("Cache-Control", "no-store");
+
+      const body = await readJsonBody(req);
+
+      if (
+        typeof body?.launchToken !== "string" ||
+        !body.launchToken
+      ) {
+        return json(res, 403, {
+          ok: false,
+          error: "Credencial requerida.",
+        });
+      }
+
+      const result = await callCoachProgressCore(
+        "session",
+        { launchToken: body.launchToken }
+      );
+
+      return json(res, result.status, result.payload);
+    }
+
+    if (
+      req.method === "POST" &&
+      url.pathname === "/coach/staff/progress/classrooms"
+    ) {
+      res.setHeader("Cache-Control", "no-store");
+
+      const body = await readJsonBody(req);
+
+      if (
+        typeof body?.progressToken !== "string" ||
+        !body.progressToken
+      ) {
+        return json(res, 403, {
+          ok: false,
+          error: "Credencial requerida.",
+        });
+      }
+
+      const result = await callCoachProgressCore(
+        "scope",
+        { progressToken: body.progressToken }
+      );
+
+      return json(res, result.status, result.payload);
+    }
+
+    if (
+      req.method === "POST" &&
+      url.pathname === "/coach/staff/progress/data"
+    ) {
+      res.setHeader("Cache-Control", "no-store");
+
+      const body = await readJsonBody(req);
+
+      const result = await getCoachStaffProgress(
+        body?.progressToken,
+        body?.scope
+      );
+
+      return json(res, result.status, result.payload);
+    }
 
     if (req.method === "POST" && url.pathname === "/coach/access/validate-pin") {
       const body = await readJsonBody(req);
@@ -1044,7 +1672,9 @@ wss.on("connection", (ws) => {
     });
   }
 
-  function startGeminiSession() {
+  let studentPractice = null;
+
+  function startGeminiSession(practice = null) {
     ready = false;
     transcriptBuffer = "";
     pendingCloseAfterTurn = false;
@@ -1063,6 +1693,9 @@ wss.on("connection", (ws) => {
         config: {
           responseModalities: [Modality.AUDIO],
           outputAudioTranscription: {},
+          ...(practice ? {
+            inputAudioTranscription: {},
+          } : {}),
           speechConfig: {
             voiceConfig: {
               prebuiltVoiceConfig: { voiceName: "Kore" },
@@ -1084,6 +1717,23 @@ wss.on("connection", (ws) => {
 
                 sendInitialInstructionIfReady();
                 return;
+              }
+
+              if (
+                practice &&
+                studentPractice === practice &&
+                practice.receivedAudio &&
+                ready
+              ) {
+                const spokenText =
+                  msg.serverContent?.inputTranscription?.text;
+
+                if (
+                  typeof spokenText === "string" &&
+                  /\p{L}/u.test(spokenText)
+                ) {
+                  void recordStudentPractice(practice);
+                }
               }
 
               const transcriptChunk =
@@ -1236,7 +1886,26 @@ wss.on("connection", (ws) => {
 
         studentName = String(msg.studentName || "").trim();
 
-        startGeminiSession();
+        const practiceStudentId =
+          !isStaffPracticeTopic(topic)
+            ? validateStudentPracticeToken(
+                msg.studentPracticeToken,
+                process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim()
+              )
+            : null;
+
+        studentPractice = practiceStudentId
+          ? {
+              id: crypto.randomUUID(),
+              studentId: practiceStudentId,
+              startedAt: new Date(),
+              receivedAudio: false,
+              recorded: false,
+              writing: false,
+            }
+          : null;
+
+        startGeminiSession(studentPractice);
         return;
       }
 
@@ -1250,6 +1919,14 @@ wss.on("connection", (ws) => {
             mimeType: "audio/pcm;rate=16000",
           },
         });
+
+        if (
+          studentPractice &&
+          typeof msg.audio === "string" &&
+          msg.audio.length > 0
+        ) {
+          studentPractice.receivedAudio = true;
+        }
       }
     } catch (err) {
       console.error("❌ ERROR CLIENT MESSAGE:", err);
@@ -1257,6 +1934,7 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
+    studentPractice = null;
     console.log("🔴 CLIENT CLOSED");
 
     if (keepAliveInterval) {
