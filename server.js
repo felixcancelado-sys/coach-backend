@@ -285,7 +285,7 @@ const staffPracticeRoles = [
 
 function isStaffPracticeTopic(topic) {
   return typeof topic === "string" &&
-    /^Y1 (Verbos|Instrucciones)/i.test(topic.trim());
+    /^Y1 (Verbos|Instrucciones|PV[1-4] Entrenamiento$)/i.test(topic.trim());
 }
 
 function createStaffPracticeToken(payload, signingKey) {
