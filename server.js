@@ -4,6 +4,24 @@ import { WebSocketServer } from "ws";
 import { GoogleGenAI, Modality } from "@google/genai";
 import pg from "pg";
 import jwt from "jsonwebtoken";
+import { initReportEmailTable, createReportEmailDelivery } from "./evaluation2027.email.mjs";
+
+import {
+  initEvaluations2027Table
+} from "./evaluation2027.mjs";
+
+import {
+  createMyBookParticipationClient
+} from "./evaluation2027.participation.mjs";
+
+import {
+  createEvaluationHttpService,
+  readEvaluationRequest
+} from "./evaluation2027.http.mjs";
+
+import {
+  EvaluationError
+} from "./evaluation2027.persistence.mjs";
 
 import { buildPrompt, fallbackItemsForTopic } from "./src/coach/coachPrompt.js";
 const { Pool } = pg;
@@ -409,10 +427,10 @@ const COACH_PROGRESS_TIMEZONE =
   process.env.COACH_PROGRESS_TIMEZONE?.trim() ||
   "America/Bogota";
 
-async function callCoachProgressCore(operation, body) {
+async function callCoachProgressCore(operation, body, kind = "progress") {
   try {
     const response = await fetch(
-      `${COACH_PROGRESS_CORE_URL}/auth/staff/progress/${operation}`,
+      `${COACH_PROGRESS_CORE_URL}/auth/staff/${kind}/${operation}`,
       {
         method: "POST",
         headers: {
@@ -1115,6 +1133,11 @@ async function validateMyBookFamilyPin(rawPin) {
    HTTP SERVER
    ========================= */
 
+const EVALUATION_2027_ENABLED =
+  process.env.EVALUATION_2027_ENABLED === "true";
+
+let evaluationApi = null;
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "OPTIONS") {
@@ -1362,6 +1385,81 @@ const server = http.createServer(async (req, res) => {
       return json(res, result.status, result.payload);
     }
 
+    /* =========================
+       EVALUATIONS 2027
+       ========================= */
+
+    if (
+      url.pathname === "/coach/family/evaluation/reports" ||
+      url.pathname.startsWith(
+        "/coach/staff/evaluation/"
+      )
+    ) {
+      res.setHeader("Cache-Control", "no-store");
+
+      if (!EVALUATION_2027_ENABLED || !evaluationApi) {
+        return json(res, 503, {
+          ok: false,
+          error: "Evaluaciones 2027 no disponibles."
+        });
+      }
+
+      if (req.method !== "POST") {
+        return json(res, 405, {
+          ok: false,
+          error: "Metodo no permitido."
+        });
+      }
+
+      let body;
+
+      try {
+        body = await readEvaluationRequest(req);
+      } catch (error) {
+        const status =
+          error instanceof EvaluationError
+            ? error.status
+            : 400;
+
+        if (status === 413) {
+          res.setHeader("Connection", "close");
+        }
+
+        return json(res, status, {
+          ok: false,
+          error: "Solicitud de evaluacion invalida."
+        });
+      }
+
+      const route =
+        url.pathname === "/coach/family/evaluation/reports"
+          ? "family/reports"
+          : url.pathname.slice(
+              "/coach/staff/evaluation/".length
+            );
+
+      if (
+        route === "family/reports" &&
+        url.pathname !== "/coach/family/evaluation/reports"
+      ) {
+        return json(res, 404, {
+          ok: false,
+          error: "Operacion no disponible."
+        });
+      }
+
+      const result = await evaluationApi.handle(
+        route,
+        body
+      );
+
+      return json(
+        res,
+        result.status,
+        result.payload
+      );
+    }
+
     if (req.method === "POST" && url.pathname === "/coach/access/validate-pin") {
       const body = await readJsonBody(req);
       const result = await validateMyBookFamilyPin(body.pin || body.code);
@@ -1391,56 +1489,22 @@ const server = http.createServer(async (req, res) => {
        REPORT CARDS / BOLETINES
        ========================= */
 
-    if (req.method === "GET" && url.pathname.startsWith("/report-card/")) {
-      const reportId = decodeURIComponent(
-        url.pathname.replace("/report-card/", "")
-      );
+    // BEGIN LEGACY REPORT RETIREMENT
 
-      if (!reportId) {
-        return json(res, 400, {
-          ok: false,
-          error: "Falta reportId",
-        });
-      }
+    if (
+      url.pathname === "/report-card" ||
+      url.pathname.startsWith("/report-card/")
+    ) {
+      res.setHeader("Cache-Control", "no-store");
 
-      const report = await getReportCard(reportId);
-
-      if (!report) {
-        return json(res, 404, {
-          ok: false,
-          error: "Boletín no encontrado",
-          reportId,
-        });
-      }
-
-      return json(res, 200, {
-        ok: true,
-        report,
+      return json(res, 410, {
+        ok: false,
+        code: "LEGACY_ENDPOINT_RETIRED",
+        error: "Este acceso a boletines ya no esta disponible."
       });
     }
 
-    if (req.method === "POST" && url.pathname === "/report-card") {
-      const body = await readJsonBody(req);
-
-      const reportId = body.reportId;
-      const report = body.report;
-
-      if (!reportId || !report) {
-        return json(res, 400, {
-          ok: false,
-          error: "Faltan reportId o report",
-        });
-      }
-
-      const savedReport = await saveReportCard(reportId, report);
-
-      return json(res, 200, {
-        ok: true,
-        reportId,
-        report: savedReport,
-        storage: pool ? "postgres" : "memory",
-      });
-    }
+    // END LEGACY REPORT RETIREMENT
 
     /* =========================
        PLATAFORMA MTBP ENDPOINTS
@@ -1613,6 +1677,56 @@ function scopeForPin(pin) {
 
 await initReportCardsTable();
 await initCoachAccessLogsTable();
+
+if (EVALUATION_2027_ENABLED) {
+  try {
+    const participationClient =
+      createMyBookParticipationClient({
+        baseUrl:
+          process.env.MY_BOOK_EVALUATION_BASE_URL ||
+          "https://my-team-book-production.up.railway.app"
+      });
+
+    await initEvaluations2027Table(pool);
+
+    let notifyPublishedReport = null;
+    const reportSecret = process.env.TIZAPP_REPORT_EMAIL_SECRET?.trim();
+    if (process.env.EVALUATION_REPORT_EMAIL_ENABLED === "true" && reportSecret && reportSecret.length >= 32) {
+      try {
+        await initReportEmailTable(pool);
+        notifyPublishedReport = createReportEmailDelivery({
+          pool, secret: reportSecret,
+          callCore: (operation, body) => callCoachProgressCore(operation, body, "evaluation"),
+        });
+      } catch {
+        console.error("Report email unavailable");
+      }
+    }
+    evaluationApi = createEvaluationHttpService({
+      notifyPublishedReport,
+      pool,
+
+      callCore: (operation, body) =>
+        callCoachProgressCore(
+          operation,
+          body,
+          "evaluation"
+        ),
+
+      getParticipation:
+        participationClient.getParticipation
+    });
+
+    console.log("Evaluations 2027 ready");
+
+  } catch {
+    evaluationApi = null;
+
+    console.error(
+      "Evaluations 2027 unavailable"
+    );
+  }
+}
 
 server.listen(PORT, () => {
   console.log(`backend ready on port ${PORT}`);
@@ -1956,4 +2070,3 @@ wss.on("connection", (ws) => {
     ready = false;
   });
 });
-
