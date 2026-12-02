@@ -45,7 +45,7 @@ export function createReportEmailDelivery({ pool, callCore, secret }) {
               AND evaluation_report_emails.state <> 'REVIEW_REQUIRED'
               AND evaluation_report_emails.first_attempt_at > NOW() - INTERVAL '23 hours'
               AND evaluation_report_emails.last_attempt_at <= NOW() - INTERVAL '60 seconds'
-            RETURNING evaluation_id
+            RETURNING evaluation_id, first_attempt_at
         `, [reportId]);
         if (!claim.rows.length) {
             const existing = await pool.query(`
@@ -60,7 +60,10 @@ export function createReportEmailDelivery({ pool, callCore, secret }) {
             }
             return { status: "RETRY_LATER" };
         }
+        const firstAttemptAt = Math.floor(new Date(claim.rows[0].first_attempt_at).getTime() / 1000);
+        if (!Number.isSafeInteger(firstAttemptAt) || firstAttemptAt <= 0) return { status: "UNCERTAIN" };
         const proof = jwt.sign({
+            firstAttemptAt,
             purpose: "published-report-email", reportId,
             studentId: input.studentId, processId: input.processId,
             scope: { institutionId: scope.institutionId,

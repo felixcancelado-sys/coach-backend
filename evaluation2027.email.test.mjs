@@ -27,12 +27,14 @@ test("No email for an unpublished evaluation", async () => {
     assert.equal(f.calls.length, 1);
 });
 test("Published evaluation uses signed proof and stores acceptance", async () => {
-    const f = fixture([[{ id }], [{ evaluation_id: id }], []]);
+    const firstAttempt = new Date();
+    const f = fixture([[{ id }], [{ evaluation_id: id, first_attempt_at: firstAttempt }], []]);
     assert.deepEqual(await f.deliver(input), { status: "ACCEPTED" });
     assert.deepEqual(f.calls[0].params, ["institution", "year", "grade", "student", "PV1"]);
     const request = f.calls.find(call => call.operation === "report-email");
     const proof = jwt.verify(request.body.proof, secret, { algorithms: ["HS256"], audience: "tizapp-report-email", issuer: "tizapp-coach-backend" });
     assert.equal(proof.reportId, id);
+    assert.equal(proof.firstAttemptAt, Math.floor(firstAttempt.getTime() / 1000));
     assert.equal(proof.studentId, input.studentId);
     assert.equal(request.body.evaluationToken, input.evaluationToken);
     assert.deepEqual(f.calls.at(-1).params, [id, "provider-test"]);
@@ -46,4 +48,36 @@ test("Expired uncertain attempt needs manual review", async () => {
     const f = fixture([[{ id }], [], [{ accepted_at: null, too_old: true, state: "UNCERTAIN" }]]);
     assert.deepEqual(await f.deliver(input), { status: "REVIEW_REQUIRED" });
     assert.ok(!f.calls.some(call => call.operation));
+});
+
+
+test("Direct report link queries only the authorized published report", async () => {
+    const { createEvaluationHttpService } = await import("./evaluation2027.http.mjs");
+    const scope = input.scope;
+    const studentId = input.studentId;
+    const pupil = { id: studentId, name: "Test student", institution: "Test school", grade: "Transition" };
+    const calls = [];
+    const api = createEvaluationHttpService({
+        async callCore(operation, body) {
+            assert.equal(operation, "family-scope");
+            assert.deepEqual(body, { reportToken: "valid-test-token" });
+            return { status: 200, payload: { studentId, academicYear: 2027, scope, pupil,
+                emailReport: { reportId: id, processId: "PV1" } } };
+        },
+        pool: { async query(sql, params) {
+            calls.push({ sql, params });
+            return { rows: [{ process_id: "PV1", published_at: new Date(), published_report: {
+                schemaVersion: 1, studentId, academicYear: 2027, processId: "PV1", overallScore: 3,
+                rubricVersion: "test", scores: {}, areaScores: {}, observations: "", myBookParticipation: null,
+            } }] };
+        } },
+    });
+    const result = await api.handle("family/reports", { reportToken: "valid-test-token", studentId: "other-student", processId: "PV4" });
+    assert.equal(result.status, 200);
+    assert.deepEqual(calls[0].params, [scope.institutionId, scope.academicYearId, scope.gradeId, studentId, id, "PV1"]);
+    assert.match(calls[0].sql, /id = \$5::uuid AND process_id = \$6/);
+    assert.equal(result.payload.reports.filter(row => row.status === "PUBLISHED").length, 1);
+    assert.equal(result.payload.emailProcessId, "PV1");
+    assert.equal((await api.handle("family/reports", { reportToken: "valid-test-token", launchToken: "other" })).status, 403);
+    assert.equal(calls.length, 1);
 });

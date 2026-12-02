@@ -154,19 +154,14 @@ export function createEvaluationHttpService({
         try {
             if (route === "family/reports") {
 
-                if (
-                    typeof body?.launchToken !== "string" ||
-                    !body.launchToken
-                ) {
+                const fromEmail = body?.reportToken !== undefined;
+                if (fromEmail ? (typeof body.reportToken !== "string" || !body.reportToken || body.reportToken.length > 4096 || body.launchToken !== undefined)
+                    : (typeof body?.launchToken !== "string" || !body.launchToken)) {
                     fail(403, "Credencial familiar requerida.");
                 }
-
-                const authorization = await callCore(
-                    "family-scope",
-                    {
-                        launchToken: body.launchToken
-                    }
-                );
+                const authorization = await callCore("family-scope", fromEmail
+                    ? { reportToken: body.reportToken }
+                    : { launchToken: body.launchToken });
 
                 if (authorization?.status !== 200) {
                     return authorization;
@@ -191,6 +186,12 @@ export function createEvaluationHttpService({
 
                 // Only Core determines the student and scope.
                 const scope = context.scope;
+                const direct = context.emailReport;
+                if (fromEmail && (!direct || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(direct.reportId)) ||
+                    !["PV1", "PV2", "PV3", "PV4"].includes(direct.processId) || context.pupil?.id !== context.studentId)) {
+                    fail(403, "Contexto de boletin invalido.");
+                }
+                if (!fromEmail && direct) fail(403, "Contexto de boletin invalido.");
 
                 const result = await pool.query(`
                     SELECT
@@ -206,13 +207,18 @@ export function createEvaluationHttpService({
                       AND status = 'PUBLISHED'
                       AND published_report IS NOT NULL
                       AND published_at IS NOT NULL
+                      ${fromEmail ? "AND id = $5::uuid AND process_id = $6" : ""}
                     ORDER BY process_id
                 `, [
                     scope.institutionId,
                     scope.academicYearId,
                     scope.gradeId,
-                    context.studentId
+                    context.studentId,
+                    ...(fromEmail ? [direct.reportId, direct.processId] : [])
                 ]);
+                if (fromEmail && (result.rows.length !== 1 || result.rows[0].process_id !== direct.processId)) {
+                    fail(404, "Boletin no disponible.");
+                }
 
                 const processes = [
                     "PV1", "PV2", "PV3", "PV4"
@@ -276,7 +282,7 @@ export function createEvaluationHttpService({
                 return success({
                     studentId: context.studentId,
                     academicYear: 2027,
-
+                    ...(fromEmail ? { pupil: context.pupil, emailProcessId: direct.processId } : {}),
                     reports: processes.map(processId =>
                         byProcess.get(processId) ?? {
                             processId,
