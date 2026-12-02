@@ -81,3 +81,23 @@ test("Direct report link queries only the authorized published report", async ()
     assert.equal((await api.handle("family/reports", { reportToken: "valid-test-token", launchToken: "other" })).status, 403);
     assert.equal(calls.length, 1);
 });
+
+test("Explicit QA resend retains original acceptance and signs a separate proof", async (t) => {
+    t.mock.method(Date, "now", () => (1796246985 + 10) * 1000);
+    const f = fixture([[{ id }], [], [{ accepted_at: new Date(), state: "ACCEPTED" }]]);
+    assert.deepEqual(await f.deliver({ ...input, qaResend: true }), { status: "ACCEPTED" });
+    const request = f.calls.find(call => call.operation === "report-email");
+    assert.ok(request);
+    const proof = jwt.verify(request.body.proof, secret, { algorithms: ["HS256"], audience: "tizapp-report-email", issuer: "tizapp-coach-backend" });
+    assert.equal(proof.qaResend, true);
+    assert.equal(proof.reportId, id);
+    assert.equal(proof.firstAttemptAt, 1796246985);
+    assert.equal(proof.processId, "PV1");
+    assert.equal(f.calls.filter(call => call.sql).length, 3);
+});
+test("Expired QA resend does not send another email", async (t) => {
+    t.mock.method(Date, "now", () => (1796246985 + 12 * 3600 + 10) * 1000);
+    const f = fixture([[{ id }], [], [{ accepted_at: new Date(), state: "ACCEPTED" }]]);
+    assert.deepEqual(await f.deliver({ ...input, qaResend: true }), { status: "ACCEPTED" });
+    assert.ok(!f.calls.some(call => call.operation));
+});

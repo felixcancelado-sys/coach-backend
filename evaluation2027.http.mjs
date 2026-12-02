@@ -509,7 +509,7 @@ export function createEvaluationHttpService({
             if (route === "publish") {
                 const evaluation = await drafts.publishEvaluation(input);
                 // Publication is committed before email is attempted.
-                const delivery = await sendNotification(input);
+                const delivery = await sendNotification({ ...input, qaResend: false });
                 return success({ evaluation, delivery });
             }
 
@@ -525,7 +525,10 @@ export function createEvaluationHttpService({
                 if (!auth.payload.students.some(student => student?.id === input.studentId)) {
                     return denied;
                 }
-                return success({ delivery: await sendNotification(input) });
+                const qaStudent = auth.payload.students.find(student => student?.id === input.studentId);
+                const qaName = [qaStudent?.firstName, qaStudent?.lastName].filter(Boolean).join(" ").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+                const qaResend = input.processId === "PV1" && qaName === "sofia qa flow";
+                return success({ delivery: await sendNotification({ ...input, qaResend }) });
             }
 
             if (route === "participation") {

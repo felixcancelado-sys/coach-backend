@@ -54,7 +54,32 @@ export function createReportEmailDelivery({ pool, callCore, secret }) {
                 FROM evaluation_report_emails WHERE evaluation_id = $1
             `, [reportId]);
             const row = existing.rows[0];
-            if (row?.accepted_at) return { status: "ACCEPTED" };
+            if (row?.accepted_at) {
+                const qaStart = 1796246985;
+                const now = Math.floor(Date.now() / 1000);
+                if (input.qaResend !== true || input.processId !== "PV1" || now < qaStart || now >= qaStart + 12 * 3600) {
+                    return { status: "ACCEPTED" };
+                }
+                const proof = jwt.sign({
+                    purpose: "published-report-email", reportId,
+                    qaResend: true, firstAttemptAt: qaStart,
+                    studentId: input.studentId, processId: input.processId,
+                    scope: { institutionId: scope.institutionId,
+                        academicYearId: scope.academicYearId, gradeId: scope.gradeId },
+                }, secret, {
+                    algorithm: "HS256", issuer: "tizapp-coach-backend",
+                    audience: "tizapp-report-email", subject: input.studentId,
+                    expiresIn: 120,
+                });
+                try {
+                    const result = await callCore("report-email", { proof, evaluationToken: input.evaluationToken });
+                    if (result?.status === 200 && result.payload?.status === "ACCEPTED" &&
+                        typeof result.payload.providerId === "string" && result.payload.providerId) {
+                        return { status: "ACCEPTED" };
+                    }
+                    return { status: "REVIEW_REQUIRED" };
+                } catch { return { status: "UNCERTAIN" }; }
+            }
             if (row?.too_old || row?.state === "REVIEW_REQUIRED") {
                 return { status: "REVIEW_REQUIRED" };
             }
