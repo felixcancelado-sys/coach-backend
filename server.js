@@ -482,7 +482,7 @@ async function callCoachProgressCore(operation, body, kind = "progress") {
 }
 
 async function getCoachAnalytics(progressToken, scope, days, endMs) {
-  if (![7, 30].includes(days) || !Number.isSafeInteger(endMs) || Math.abs(Date.now() - endMs) > 600000) {
+  if (![7, 30, 365].includes(days) || !Number.isSafeInteger(endMs) || Math.abs(Date.now() - endMs) > 600000) {
     return { status: 400, payload: { error: "Periodo no valido." } };
   }
   if (
@@ -589,8 +589,23 @@ async function getCoachAnalytics(progressToken, scope, days, endMs) {
       LEFT JOIN practices p ON p.tizapp_student_id = u.student_id
       LEFT JOIN accesses a ON a.tizapp_student_id = u.student_id
     `, [ids, new Date(endMs - days * 86400000), new Date(endMs)]);
+    const bucketDays = days === 7 ? 1 : days === 30 ? 7 : 30;
+    const fromMs = endMs - days * 86400000;
+    const trendResult = await pool.query(`
+      SELECT FLOOR(EXTRACT(EPOCH FROM (practiced_at - $2::timestamptz)) / $4::double precision)::int AS bucket,
+             COUNT(DISTINCT tizapp_student_id)::int AS active
+      FROM coach_practice_sessions
+      WHERE tizapp_student_id = ANY($1::text[]) AND practiced_at >= $2 AND practiced_at < $3
+      GROUP BY 1 ORDER BY 1
+    `, [ids, new Date(fromMs), new Date(endMs), bucketDays * 86400]);
+    const trendMap = new Map(trendResult.rows.map(row => [row.bucket, row.active]));
+    const trend = Array.from({ length: Math.ceil(days / bucketDays) }, (_, index) => ({
+      startMs: fromMs + index * bucketDays * 86400000,
+      endMs: Math.min(endMs, fromMs + (index + 1) * bucketDays * 86400000),
+      active: trendMap.get(index) ?? 0,
+    }));
     const byId = new Map(result.rows.map(row => [row.student_id, row]));
-    return { status: 200, payload: { days, endMs, rows: students.map(student => {
+    return { status: 200, payload: { days, endMs, trend, rows: students.map(student => {
       const row = byId.get(student.id);
       return { studentId: student.id, name: `${student.firstName} ${student.lastName}`.trim(),
         coverage: row?.known ? "KNOWN" : "NO_RECORD", count: row?.known ? Number(row.count ?? 0) : null,
