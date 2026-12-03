@@ -1,5 +1,6 @@
 import http from "http";
 import { cardForMode, metricIdentity, initCardMetrics, readCardMetrics, recordCardPractice } from "./coach-card-metrics-2027.mjs";
+import { readCoachGoals } from "./coach-participation-goals.mjs";
 import crypto from "crypto";
 import { WebSocketServer } from "ws";
 import { GoogleGenAI, Modality } from "@google/genai";
@@ -1293,6 +1294,21 @@ const server = http.createServer(async (req, res) => {
     }
 
     const url = new URL(req.url || "/", "http://localhost");
+
+    // BEGIN COACH PARTICIPATION GOALS
+    if (url.pathname === "/coach/goals") {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== "POST") return json(res,405,{ok:false});
+      let body;
+      try { body = await readEvaluationRequest(req); }
+      catch (e) { return json(res,e instanceof EvaluationError && e.status === 413 ? 413 : 400,{ok:false}); }
+      const identity = metricIdentity(jwt, body?.practiceToken, process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim());
+      if (!identity) return json(res,403,{ok:false});
+      if (!cardMetricsReady) return json(res,503,{ok:false});
+      try { return json(res,200,await readCoachGoals(pool,identity)); }
+      catch { return json(res,503,{ok:false}); }
+    }
+    // END COACH PARTICIPATION GOALS
 
     if (req.method === "POST" && url.pathname === "/coach/2027/card-metrics") {
       res.setHeader("Cache-Control", "no-store");
