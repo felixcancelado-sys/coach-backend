@@ -316,6 +316,8 @@ export function createEvaluationHttpService({
                     "finalize",
                     "publish",
                     "notify",
+                    "email/status",
+                    "email/resend",
                     "participation"
                 ].includes(route)
             ) {
@@ -509,11 +511,11 @@ export function createEvaluationHttpService({
             if (route === "publish") {
                 const evaluation = await drafts.publishEvaluation(input);
                 // Publication is committed before email is attempted.
-                const delivery = await sendNotification({ ...input, qaResend: false });
+                const delivery = await sendNotification({ ...input, emailAction: "initial" });
                 return success({ evaluation, delivery });
             }
 
-            if (route === "notify") {
+            if (route === "notify" || route === "email/status" || route === "email/resend") {
                 if (!validId(input.studentId) ||
                     !["PV1", "PV2", "PV3", "PV4"].includes(input.processId)) {
                     fail(400, "Contexto de evaluacion invalido.");
@@ -525,10 +527,8 @@ export function createEvaluationHttpService({
                 if (!auth.payload.students.some(student => student?.id === input.studentId)) {
                     return denied;
                 }
-                const qaStudent = auth.payload.students.find(student => student?.id === input.studentId);
-                const qaName = [qaStudent?.firstName, qaStudent?.lastName].filter(Boolean).join(" ").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-                const qaResend = input.processId === "PV1" && qaName === "sofia qa flow";
-                return success({ delivery: await sendNotification({ ...input, qaResend }) });
+                const emailAction = route === "email/status" ? "status" : route === "email/resend" ? "resend" : "initial";
+                return success({ delivery: await sendNotification({ ...input, emailAction }) });
             }
 
             if (route === "participation") {
