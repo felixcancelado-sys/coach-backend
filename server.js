@@ -1447,6 +1447,7 @@ const server = http.createServer(async (req, res) => {
         student: {
           id: payload.staffAccountId,
           firstName: payload.fullName || "",
+          gender: payload.gender === "MALE" || payload.gender === "FEMALE" ? payload.gender : null,
           lastName: "",
           displayName: payload.fullName || "",
           role: payload.role,
