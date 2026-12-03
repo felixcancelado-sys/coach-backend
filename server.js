@@ -1,4 +1,5 @@
 import http from "http";
+import { cardForMode, metricIdentity, initCardMetrics, readCardMetrics, recordCardPractice } from "./coach-card-metrics-2027.mjs";
 import crypto from "crypto";
 import { WebSocketServer } from "ws";
 import { GoogleGenAI, Modality } from "@google/genai";
@@ -310,6 +311,7 @@ function createStaffPracticeToken(payload, signingKey) {
   return jwt.sign(
     {
       purpose: "staff-practice",
+      academicYear: 2027,
       role: payload.role,
       staffAccountId: payload.staffAccountId,
     },
@@ -367,6 +369,7 @@ function createStudentPracticeToken(payload, signingKey) {
   return jwt.sign(
     {
       purpose: "student-practice",
+      academicYear: payload.academicYear?.year ?? null,
       role: "student",
       tizappStudentId: payload.studentId,
     },
@@ -1280,6 +1283,7 @@ const EVALUATION_2027_ENABLED =
   process.env.EVALUATION_2027_ENABLED === "true";
 
 let evaluationApi = null;
+let cardMetricsReady = false;
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -1289,6 +1293,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     const url = new URL(req.url || "/", "http://localhost");
+
+    if (req.method === "POST" && url.pathname === "/coach/2027/card-metrics") {
+      res.setHeader("Cache-Control", "no-store");
+      let body;
+      try { body = await readEvaluationRequest(req); }
+      catch (e) { return json(res,e instanceof EvaluationError && e.status === 413 ? 413 : 400,{ok:false}); }
+      const identity = metricIdentity(jwt, body?.practiceToken, process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim());
+      if (!identity) return json(res, 403, {ok:false});
+      if (!cardMetricsReady) return json(res, 503, {ok:false});
+      try { return json(res,200,{ok:true, academicYear:2027,counts:await readCardMetrics(pool,identity)}); }
+      catch { return json(res,503,{ok:false}); }
+    }
 
     /* =========================
        TIZAPP SSO / MY COACH
@@ -1831,6 +1847,7 @@ function scopeForPin(pin) {
 
 await initReportCardsTable();
 await initCoachAccessLogsTable();
+try { cardMetricsReady = await initCardMetrics(pool); } catch { console.error("Card metrics storage unavailable"); }
 
 if (EVALUATION_2027_ENABLED) {
   try {
@@ -1941,6 +1958,7 @@ wss.on("connection", (ws) => {
   }
 
   let studentPractice = null;
+  let practiceStarted = false;
 
   function startGeminiSession(practice = null) {
     ready = false;
@@ -2000,7 +2018,14 @@ wss.on("connection", (ws) => {
                   typeof spokenText === "string" &&
                   /\p{L}/u.test(spokenText)
                 ) {
-                  void recordStudentPractice(practice);
+                  if (practice.studentId) void recordStudentPractice(practice);
+                  if (cardMetricsReady && practice.cardIdentity && practice.card) {
+                    void recordCardPractice(pool, practice).then(result => {
+                      if (result && studentPractice === practice && ws.readyState === ws.OPEN) {
+                        ws.send(JSON.stringify({type:"cardPracticeRecorded", ...result}));
+                      }
+                    }).catch(() => console.error("Card practice tracking failed"));
+                  }
                 }
               }
 
@@ -2129,6 +2154,7 @@ wss.on("connection", (ws) => {
       }
 
       if (msg.type === "startSession") {
+        if (practiceStarted) return;
         if (isStaffPracticeTopic(msg.topic)) {
           const signingKey =
             process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim();
@@ -2162,10 +2188,17 @@ wss.on("connection", (ws) => {
               )
             : null;
 
-        studentPractice = practiceStudentId
+        const cardIdentity = msg.staffPracticeToken && msg.studentPracticeToken ? null : metricIdentity(jwt,
+          msg.staffPracticeToken || msg.studentPracticeToken,
+          process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim());
+        const card = cardIdentity ? cardForMode(topic,cardIdentity) : null;
+        practiceStarted = true;
+        studentPractice = (practiceStudentId || card)
           ? {
               id: crypto.randomUUID(),
               studentId: practiceStudentId,
+              cardIdentity,
+              card,
               startedAt: new Date(),
               receivedAudio: false,
               recorded: false,
