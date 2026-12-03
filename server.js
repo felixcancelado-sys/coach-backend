@@ -1414,6 +1414,7 @@ const server = http.createServer(async (req, res) => {
           student: {
             id: payload.studentId,
             firstName: payload.firstName || "",
+            gender: payload.gender === "MALE" || payload.gender === "FEMALE" ? payload.gender : null,
             lastName: payload.lastName || "",
             displayName: [payload.firstName, payload.lastName]
               .filter(Boolean)
