@@ -481,6 +481,126 @@ async function callCoachProgressCore(operation, body, kind = "progress") {
   }
 }
 
+async function getCoachAnalytics(progressToken, scope, days, endMs) {
+  if (![7, 30].includes(days) || !Number.isSafeInteger(endMs) || Math.abs(Date.now() - endMs) > 600000) {
+    return { status: 400, payload: { error: "Periodo no valido." } };
+  }
+  if (
+    typeof progressToken !== "string" ||
+    !progressToken
+  ) {
+    return {
+      status: 403,
+      payload: {
+        ok: false,
+        error: "Credencial requerida.",
+      },
+    };
+  }
+
+  if (
+    !scope ||
+    !["institutionId", "academicYearId", "gradeId"]
+      .every(key =>
+        typeof scope[key] === "string" &&
+        scope[key].length > 0
+      )
+  ) {
+    return {
+      status: 400,
+      payload: {
+        ok: false,
+        error: "Salon requerido.",
+      },
+    };
+  }
+
+  const authorization = await callCoachProgressCore(
+    "scope",
+    {
+      progressToken,
+      scope: {
+        institutionId: scope.institutionId,
+        academicYearId: scope.academicYearId,
+        gradeId: scope.gradeId,
+      },
+    }
+  );
+
+  if (authorization.status !== 200) {
+    return authorization;
+  }
+
+  const classroom = authorization.payload?.classroom;
+  const students = authorization.payload?.students;
+
+  if (
+    !classroom ||
+    classroom.institutionId !== scope.institutionId ||
+    classroom.academicYearId !== scope.academicYearId ||
+    classroom.gradeId !== scope.gradeId ||
+    classroom.academicYear?.year !== 2027 ||
+    typeof classroom.institution?.name !== "string" ||
+    typeof classroom.grade?.displayName !== "string" ||
+    !Array.isArray(students) ||
+    !students.every(student =>
+      student &&
+      typeof student.id === "string" &&
+      student.id.length > 0 &&
+      typeof student.firstName === "string" &&
+      typeof student.lastName === "string"
+    )
+  ) {
+    return {
+      status: 502,
+      payload: {
+        ok: false,
+        error: "Respuesta institucional invalida.",
+      },
+    };
+  }
+
+  if (!pool) {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        error: "Registros de progreso no disponibles.",
+      },
+    };
+  }
+
+  const ids = [...new Set(
+    students.map(student => student.id)
+  )];
+
+  try {
+    const result = await pool.query(`
+      WITH practices AS (
+        SELECT tizapp_student_id, COUNT(*) FILTER (WHERE practiced_at >= $2 AND practiced_at < $3)::int AS count,
+          MAX(practiced_at) FILTER (WHERE practiced_at >= $2 AND practiced_at < $3) AS last_at
+        FROM coach_practice_sessions WHERE tizapp_student_id = ANY($1::text[]) GROUP BY tizapp_student_id
+      ), accesses AS (
+        SELECT DISTINCT tizapp_student_id FROM coach_sso_accesses WHERE tizapp_student_id = ANY($1::text[])
+      )
+      SELECT u.student_id, p.count, p.last_at,
+        (a.tizapp_student_id IS NOT NULL OR p.tizapp_student_id IS NOT NULL) AS known
+      FROM unnest($1::text[]) u(student_id)
+      LEFT JOIN practices p ON p.tizapp_student_id = u.student_id
+      LEFT JOIN accesses a ON a.tizapp_student_id = u.student_id
+    `, [ids, new Date(endMs - days * 86400000), new Date(endMs)]);
+    const byId = new Map(result.rows.map(row => [row.student_id, row]));
+    return { status: 200, payload: { days, endMs, rows: students.map(student => {
+      const row = byId.get(student.id);
+      return { studentId: student.id, name: `${student.firstName} ${student.lastName}`.trim(),
+        coverage: row?.known ? "KNOWN" : "NO_RECORD", count: row?.known ? Number(row.count ?? 0) : null,
+        lastAt: row?.last_at ?? null };
+    }) } };
+  } catch {
+    return { status: 503, payload: { error: "No pudimos consultar Analytics de My Coach." } };
+  }
+}
+
 async function getCoachStaffProgress(progressToken, scope) {
   if (
     typeof progressToken !== "string" ||
@@ -1366,6 +1486,15 @@ const server = http.createServer(async (req, res) => {
         { progressToken: body.progressToken }
       );
 
+      return json(res, result.status, result.payload);
+    }
+
+    if (req.method === "POST" && url.pathname === "/coach/staff/analytics/participation") {
+      res.setHeader("Cache-Control", "no-store");
+      let body;
+      try { body = await readJsonBody(req); }
+      catch { return json(res, 400, { error: "Solicitud invalida." }); }
+      const result = await getCoachAnalytics(body?.progressToken, body?.scope, body?.days, body?.endMs);
       return json(res, result.status, result.payload);
     }
 
