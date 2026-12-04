@@ -53,13 +53,30 @@ export function calculateCoachGoal(identity,now,rows=[]) {
   const toDateTarget=days.filter(d=>d.date<=today).reduce((a,d)=>a+d.target,0);
   return {...base,status:target===0?'NO_GOAL':credited===target?'MET':'IN_PROGRESS',week:{period:week.period,number:week.week,start:week.start,endExclusive:week.endExclusive},daily:days.find(d=>d.date===today),weekly:{target,credited,actual,percent:percent(credited,target),toDateTarget,toDatePercent:percent(credited,toDateTarget)},days};
 }
+export function calculateCoachStreak(identity,now,rows=[]) {
+  let current=0,best=0;
+  const ctx=goalContext(identity,now);
+  if(ctx.status==='NOT_CONFIGURED') return null;
+  for(const week of annualBookPlan(identity.year)) {
+    if(weekBoundary(week.start)>now) break;
+    const asOf=new Date(Math.min(now.getTime(),weekBoundary(week.endExclusive).getTime()-1));
+    const goal=calculateCoachGoal(identity,asOf,rows.filter(r=>r.day>=week.start&&r.day<week.endExclusive));
+    for(const day of goal.days) {
+      if(day.status==='MET') { current++; best=Math.max(best,current); }
+      else if(day.status==='MISSED') current=0;
+    }
+  }
+  return {current,best,unit:'day',scope:'academic_year',provisional:true};
+}
 export async function readCoachGoals(pool,identity,now=new Date()) {
   const ctx=goalContext(identity,now);
-  if(!ctx.week) return calculateCoachGoal(identity,now);
+  if(ctx.status==='NOT_CONFIGURED') return {...calculateCoachGoal(identity,now),streak:null};
+  if(ctx.status==='NOT_STARTED') return {...calculateCoachGoal(identity,now),streak:calculateCoachStreak(identity,now)};
   if(!pool) throw Error('Storage unavailable');
+  const plan=annualBookPlan(identity.year);
   const result=await pool.query(`SELECT to_char(practiced_at AT TIME ZONE 'America/Bogota','YYYY-MM-DD') AS day, category, COUNT(*)::int AS count
     FROM coach_card_practices_2027
     WHERE account_kind=$1 AND account_id=$2 AND academic_year=$3 AND practiced_at >= $4 AND practiced_at < $5 AND practiced_at <= $6
-    GROUP BY 1,2`,[identity.kind,identity.id,identity.year,weekBoundary(ctx.week.start),weekBoundary(ctx.week.endExclusive),now]);
-  return calculateCoachGoal(identity,now,result.rows);
+    GROUP BY 1,2`,[identity.kind,identity.id,identity.year,weekBoundary(plan[0].start),weekBoundary(plan[plan.length-1].endExclusive),now]);
+  return {...calculateCoachGoal(identity,now,result.rows),streak:calculateCoachStreak(identity,now,result.rows)};
 }
