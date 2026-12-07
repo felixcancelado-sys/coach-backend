@@ -1,4 +1,5 @@
 import http from "http";
+import { visualPilotAllowed, emitVisualPilotColor } from "./coach-visual-pilot.mjs";
 import { cardForMode, metricIdentity, initCardMetrics, readCardMetrics, recordCardPractice } from "./coach-card-metrics-2027.mjs";
 import { readCoachGoals } from "./coach-participation-goals.mjs";
 import { readCoachClosedRanking } from "./coach-integral-ranking.mjs";
@@ -1997,6 +1998,7 @@ wss.on("connection", (ws) => {
 
   let studentPractice = null;
   let practiceStarted = false;
+  let visualPilot = false;
 
   function startGeminiSession(practice = null) {
     ready = false;
@@ -2108,11 +2110,14 @@ wss.on("connection", (ws) => {
                   return;
                 }
 
+                const visualTranscript = visualPilot ? transcriptBuffer : "";
                 transcriptBuffer = "";
 
                 if (ws.readyState === ws.OPEN) {
                   ws.send(JSON.stringify({ type: "turnComplete" }));
                 }
+                // Original audio and turn signaling already completed.
+                emitVisualPilotColor(ws, visualPilot, visualTranscript);
               }
             } catch (err) {
               console.error("❌ ERROR MENSAJE:", err);
@@ -2230,6 +2235,12 @@ wss.on("connection", (ws) => {
           msg.staffPracticeToken || msg.studentPracticeToken,
           process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim());
         const card = cardIdentity ? cardForMode(topic,cardIdentity) : null;
+        visualPilot = visualPilotAllowed({
+          enabled: process.env.TIZAPP_COACH_VISUAL_PILOT,
+          requested: msg.visualPilot,
+          topic,
+          authorized: Boolean(cardIdentity && card),
+        });
         practiceStarted = true;
         studentPractice = (practiceStudentId || card)
           ? {
