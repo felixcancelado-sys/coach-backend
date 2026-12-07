@@ -1,6 +1,7 @@
 import http from "http";
 import { cardForMode, metricIdentity, initCardMetrics, readCardMetrics, recordCardPractice } from "./coach-card-metrics-2027.mjs";
 import { readCoachGoals } from "./coach-participation-goals.mjs";
+import { participationAuthorized, participationIdentity } from "./participation-read-auth.mjs";
 import crypto from "crypto";
 import { WebSocketServer } from "ws";
 import { GoogleGenAI, Modality } from "@google/genai";
@@ -1295,6 +1296,21 @@ const server = http.createServer(async (req, res) => {
 
     const url = new URL(req.url || "/", "http://localhost");
 
+    // Internal service-to-service read only; distinct from the student/staff practice tokens.
+    if (url.pathname === "/coach/internal/participation-goals") {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== "POST") return json(res,405,{ok:false});
+      if (!participationAuthorized(req.headers.authorization, process.env.TIZAPP_PARTICIPATION_READ_SECRET)) return json(res,403,{ok:false});
+      let body;
+      try { body = await readEvaluationRequest(req); }
+      catch (e) { return json(res,e instanceof EvaluationError && e.status === 413 ? 413 : 400,{ok:false}); }
+      const request = participationIdentity(body);
+      if (!request) return json(res,400,{ok:false});
+      if (!cardMetricsReady) return json(res,503,{ok:false});
+      const identity = {kind:request.role === "family" ? "student" : "staff",role:request.role === "family" ? "student" : "teacher",id:request.subjectId,year:request.academicYear};
+      try { return json(res,200,await readCoachGoals(pool,identity)); }
+      catch { return json(res,503,{ok:false}); }
+    }
     // BEGIN COACH PARTICIPATION GOALS
     if (url.pathname === "/coach/goals") {
       res.setHeader("Cache-Control", "no-store");
