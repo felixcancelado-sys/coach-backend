@@ -1,6 +1,7 @@
 import http from "http";
 import { cardForMode, metricIdentity, initCardMetrics, readCardMetrics, recordCardPractice } from "./coach-card-metrics-2027.mjs";
 import { readCoachGoals } from "./coach-participation-goals.mjs";
+import { readCoachClosedRanking } from "./coach-integral-ranking.mjs";
 import { participationAuthorized, participationIdentity } from "./participation-read-auth.mjs";
 import crypto from "crypto";
 import { WebSocketServer } from "ws";
@@ -617,8 +618,13 @@ async function getCoachAnalytics(progressToken, scope, days, endMs, simple = fal
       endMs: Math.min(endMs, fromMs + (index + 1) * bucketDays * 86400000),
       active: trendMap.get(index) ?? 0,
     }));
+    let ranking = null;
+    if (simple && typeof classroom.grade?.code === 'string' && classroom.grade.code.trim().toUpperCase().startsWith('TRA')) {
+      try { ranking = await readCoachClosedRanking(pool, classroom.academicYear.year, new Date(Math.min(endMs, Date.now())), ids); }
+      catch { /* Preserve existing Analytics; unknown is not zero. */ }
+    }
     const byId = new Map(result.rows.map(row => [row.student_id, row]));
-    return { status: 200, payload: { days, endMs, trend, weekdays, rows: students.map(student => {
+    return { status: 200, payload: { days, endMs, trend, weekdays, ranking, rows: students.map(student => {
       const row = byId.get(student.id);
       return { studentId: student.id, name: `${student.firstName} ${student.lastName}`.trim(),
         coverage: row?.known ? "KNOWN" : "NO_RECORD", count: row?.known ? Number(row.count ?? 0) : null,
