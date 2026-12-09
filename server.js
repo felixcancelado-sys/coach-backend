@@ -1,5 +1,5 @@
 import http from "http";
-import { visualPilotAllowed, emitVisualPilotColor } from "./coach-visual-pilot.mjs";
+import { catalogVisualAllowed, emitCatalogVisual } from "./coach-visual-catalog.mjs";
 import { cardForMode, metricIdentity, initCardMetrics, readCardMetrics, recordCardPractice } from "./coach-card-metrics-2027.mjs";
 import { readCoachGoals } from "./coach-participation-goals.mjs";
 import { readCoachClosedRanking } from "./coach-integral-ranking.mjs";
@@ -2117,7 +2117,7 @@ wss.on("connection", (ws) => {
                   ws.send(JSON.stringify({ type: "turnComplete" }));
                 }
                 // Original audio and turn signaling already completed.
-                emitVisualPilotColor(ws, visualPilot, visualTranscript);
+                emitCatalogVisual(ws, visualPilot, topic, items, visualTranscript);
               }
             } catch (err) {
               console.error("❌ ERROR MENSAJE:", err);
@@ -2235,11 +2235,11 @@ wss.on("connection", (ws) => {
           msg.staffPracticeToken || msg.studentPracticeToken,
           process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim());
         const card = cardIdentity ? cardForMode(topic,cardIdentity) : null;
-        visualPilot = visualPilotAllowed({
+        visualPilot = catalogVisualAllowed({
           enabled: process.env.TIZAPP_COACH_VISUAL_PILOT,
           requested: msg.visualPilot,
           topic,
-          authorized: Boolean(cardIdentity && card),
+          authorized: Boolean(cardIdentity && (card || (topic !== "colors" && (!isStaffPracticeTopic(topic) || cardIdentity.kind === "staff")))),
         });
         practiceStarted = true;
         studentPractice = (practiceStudentId || card)
