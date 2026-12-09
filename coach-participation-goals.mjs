@@ -1,3 +1,4 @@
+import { qaSubjectDate } from "./coach-qa-clock.mjs";
 import { annualBookPlan, currentBookWeek, weekBoundary } from './coach-goals-calendar.mjs';
 const DAY = 86400000;
 const iso = ms => new Date(ms).toISOString().slice(0,10);
@@ -68,7 +69,7 @@ export function calculateCoachStreak(identity,now,rows=[]) {
   }
   return {current,best,unit:'day',scope:'academic_year',provisional:true};
 }
-export async function readCoachGoals(pool,identity,now=new Date()) {
+export async function readCoachGoals(pool,identity,now=qaSubjectDate(identity)??new Date()) {
   const ctx=goalContext(identity,now);
   if(ctx.status==='NOT_CONFIGURED') return {...calculateCoachGoal(identity,now),streak:null};
   if(ctx.status==='NOT_STARTED') return {...calculateCoachGoal(identity,now),streak:calculateCoachStreak(identity,now)};

@@ -1,3 +1,4 @@
+import { qaClassroomDate } from "./coach-qa-clock.mjs";
 import http from "http";
 import { catalogVisualAllowed, emitCatalogVisual } from "./coach-visual-catalog.mjs";
 import { cardForMode, metricIdentity, initCardMetrics, readCardMetrics, recordCardPractice } from "./coach-card-metrics-2027.mjs";
@@ -489,6 +490,7 @@ async function callCoachProgressCore(operation, body, kind = "progress") {
 }
 
 async function getCoachAnalytics(progressToken, scope, days, endMs, simple = false) {
+  const requestedEndMs = endMs;
   if (![7, 30, 365].includes(days) || !Number.isSafeInteger(endMs) || Math.abs(Date.now() - endMs) > 600000) {
     return { status: 400, payload: { error: "Periodo no valido." } };
   }
@@ -580,6 +582,8 @@ async function getCoachAnalytics(progressToken, scope, days, endMs, simple = fal
   const ids = [...new Set(
     students.map(student => student.id)
   )];
+  const qaDate = qaClassroomDate(classroom.institutionId, ids);
+  if (qaDate) endMs = qaDate.getTime();
 
   try {
     const result = await pool.query(`
@@ -621,11 +625,11 @@ async function getCoachAnalytics(progressToken, scope, days, endMs, simple = fal
     }));
     let ranking = null;
     if (simple && typeof classroom.grade?.code === 'string' && classroom.grade.code.trim().toUpperCase().startsWith('TRA')) {
-      try { ranking = await readCoachClosedRanking(pool, classroom.academicYear.year, new Date(Math.min(endMs, Date.now())), ids); }
+      try { ranking = await readCoachClosedRanking(pool, classroom.academicYear.year, qaDate ?? new Date(Math.min(endMs, Date.now())), ids); }
       catch { /* Preserve existing Analytics; unknown is not zero. */ }
     }
     const byId = new Map(result.rows.map(row => [row.student_id, row]));
-    return { status: 200, payload: { days, endMs, trend, weekdays, ranking, rows: students.map(student => {
+    return { status: 200, payload: { days, endMs: requestedEndMs, ...(qaDate ? { simulatedAt: qaDate.toISOString() } : {}), trend, weekdays, ranking, rows: students.map(student => {
       const row = byId.get(student.id);
       return { studentId: student.id, name: `${student.firstName} ${student.lastName}`.trim(),
         coverage: row?.known ? "KNOWN" : "NO_RECORD", count: row?.known ? Number(row.count ?? 0) : null,
