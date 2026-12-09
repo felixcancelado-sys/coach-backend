@@ -1,3 +1,4 @@
+import { readInstitutionStartMonth, institutionCalendarReady } from "./institution-calendar.mjs";
 import { qaClassroomDate } from "./coach-qa-clock.mjs";
 import http from "http";
 import { catalogVisualAllowed, emitCatalogVisual } from "./coach-visual-catalog.mjs";
@@ -625,7 +626,7 @@ async function getCoachAnalytics(progressToken, scope, days, endMs, simple = fal
     }));
     let ranking = null;
     if (simple && typeof classroom.grade?.code === 'string' && classroom.grade.code.trim().toUpperCase().startsWith('TRA')) {
-      try { ranking = await readCoachClosedRanking(pool, classroom.academicYear.year, qaDate ?? new Date(Math.min(endMs, Date.now())), ids); }
+      try { const startMonth = await readInstitutionStartMonth(COACH_PROGRESS_CORE_URL,"institution",classroom.institutionId,classroom.academicYear.year); ranking = await readCoachClosedRanking(pool, classroom.academicYear.year, qaDate ?? new Date(Math.min(endMs, Date.now())), ids,startMonth); }
       catch { /* Preserve existing Analytics; unknown is not zero. */ }
     }
     const byId = new Map(result.rows.map(row => [row.student_id, row]));
@@ -1306,6 +1307,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const url = new URL(req.url || "/", "http://localhost");
+    if (req.method === "GET" && url.pathname === "/institution-calendar-health") { res.setHeader("Cache-Control","no-store"); const ok=await institutionCalendarReady(COACH_PROGRESS_CORE_URL); return json(res,ok?200:503,{ok,institutionCalendar:"v1"}); }
 
     // Internal service-to-service read only; distinct from the student/staff practice tokens.
     if (url.pathname === "/coach/internal/participation-goals") {
@@ -1319,7 +1321,10 @@ const server = http.createServer(async (req, res) => {
       if (!request) return json(res,400,{ok:false});
       if (!cardMetricsReady) return json(res,503,{ok:false});
       const identity = {kind:request.role === "family" ? "student" : "staff",role:request.role === "family" ? "student" : "teacher",id:request.subjectId,year:request.academicYear};
-      try { return json(res,200,await readCoachGoals(pool,identity)); }
+      try {
+        const startMonth = identity.role === "student" || identity.role === "teacher" ? await readInstitutionStartMonth(COACH_PROGRESS_CORE_URL,identity.role === "student" ? "family" : "teacher",identity.id,identity.year) : 2;
+        return json(res,200,await readCoachGoals(pool,{...identity,startMonth}));
+      }
       catch { return json(res,503,{ok:false}); }
     }
     // BEGIN COACH PARTICIPATION GOALS
@@ -1332,7 +1337,10 @@ const server = http.createServer(async (req, res) => {
       const identity = metricIdentity(jwt, body?.practiceToken, process.env.TIZAPP_MODULE_LAUNCH_JWT_SECRET?.trim());
       if (!identity) return json(res,403,{ok:false});
       if (!cardMetricsReady) return json(res,503,{ok:false});
-      try { return json(res,200,await readCoachGoals(pool,identity)); }
+      try {
+        const startMonth = identity.role === "student" || identity.role === "teacher" ? await readInstitutionStartMonth(COACH_PROGRESS_CORE_URL,identity.role === "student" ? "family" : "teacher",identity.id,identity.year) : 2;
+        return json(res,200,await readCoachGoals(pool,{...identity,startMonth}));
+      }
       catch { return json(res,503,{ok:false}); }
     }
     // END COACH PARTICIPATION GOALS

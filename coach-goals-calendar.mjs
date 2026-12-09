@@ -17,18 +17,19 @@ function easter(year) {
 }
 // Optional per-year replacement of recess Mondays. No external calendar lookup.
 const recessOverrides = {};
-export function annualBookPlan(year) {
+export function annualBookPlan(year, startMonth = 2) {
     if (!Number.isInteger(year) || year < 2027 || year > 2099)
         throw new Error("Unsupported academic year");
-    const june = nextMonday(date(year, 6, 1)) + 14 * DAY;
+    if (startMonth !== 2 && startMonth !== 3) throw new Error("Invalid institutional start month");
+  const june = nextMonday(date(year, 6, 1)) + 14 * DAY;
     const october = nextMonday(date(year, 10, 1)) + 7 * DAY;
     const defaultRecesses = [easter(year) - 6 * DAY, june, june + 7 * DAY, october].map(iso);
     const recesses = new Set(recessOverrides[year] ?? defaultRecesses);
     const periods = [
-        { code: "PV1", start: nextMonday(date(year, 2, 1)), count: 7, units: [1, 2] },
+        { code: "PV1", start: nextMonday(date(year, startMonth, 1)), count: startMonth === 3 ? 6 : 7, units: [1, 2] },
         { code: "PV2", start: monday(date(year, 4, 1)), count: 8, units: [3, 4, 5] },
-        { code: "PV3", start: monday(date(year, 6, 1)), count: 10, units: [6, 7, 8] },
-        { code: "PV4", start: monday(date(year, 9, 1)), count: 7, units: [9, 10] },
+        { code: "PV3", start: monday(date(year, 6, 1)), count: startMonth === 3 ? 8 : 10, units: [6, 7, 8] },
+        { code: "PV4", start: monday(date(year, 9, 1)), count: startMonth === 3 ? 6 : 7, units: [9, 10] },
     ];
     const result = [];
     let nextFree = periods[0].start;

@@ -23,13 +23,13 @@ const dayAt = now => iso(now.getTime()-5*3600000);
 export function goalContext(identity,now) {
   const today=dayAt(now);
   if (!identity || !Number.isInteger(identity.year) || identity.year<2027 || identity.year>2099 || !(identity.kind==='student'&&identity.role==='student'||identity.kind==='staff'&&identity.role==='teacher')) return {today,status:'NOT_CONFIGURED',week:null};
-  const plan=annualBookPlan(identity.year);
+  const plan=annualBookPlan(identity.year,identity.startMonth ?? 2);
   const week=currentBookWeek(plan,now);
   return {today,status:week?'ACTIVE':now<weekBoundary(plan[0].start)?'NOT_STARTED':'NO_GOAL',week};
 }
 export function calculateCoachGoal(identity,now,rows=[]) {
   const ctx=goalContext(identity,now);
-  const base={ok:true,academicYear:identity.year,timezone:'America/Bogota',role:identity.role,today:ctx.today};
+  const base={ok:true,academicYear:identity.year,timezone:'America/Bogota',role:identity.role,today:ctx.today,startMonth:identity.startMonth ?? 2};
   if (!ctx.week) return {...base,status:ctx.status,week:null,daily:null,weekly:null,days:[]};
   const {week,today}=ctx;
   const staff=identity.kind==='staff';
@@ -58,7 +58,7 @@ export function calculateCoachStreak(identity,now,rows=[]) {
   let current=0,best=0;
   const ctx=goalContext(identity,now);
   if(ctx.status==='NOT_CONFIGURED') return null;
-  for(const week of annualBookPlan(identity.year)) {
+  for(const week of annualBookPlan(identity.year,identity.startMonth ?? 2)) {
     if(weekBoundary(week.start)>now) break;
     const asOf=new Date(Math.min(now.getTime(),weekBoundary(week.endExclusive).getTime()-1));
     const goal=calculateCoachGoal(identity,asOf,rows.filter(r=>r.day>=week.start&&r.day<week.endExclusive));
@@ -74,7 +74,7 @@ export async function readCoachGoals(pool,identity,now=qaSubjectDate(identity)??
   if(ctx.status==='NOT_CONFIGURED') return {...calculateCoachGoal(identity,now),streak:null};
   if(ctx.status==='NOT_STARTED') return {...calculateCoachGoal(identity,now),streak:calculateCoachStreak(identity,now)};
   if(!pool) throw Error('Storage unavailable');
-  const plan=annualBookPlan(identity.year);
+  const plan=annualBookPlan(identity.year,identity.startMonth ?? 2);
   const result=await pool.query(`SELECT to_char(practiced_at AT TIME ZONE 'America/Bogota','YYYY-MM-DD') AS day, category, COUNT(*)::int AS count
     FROM coach_card_practices_2027
     WHERE account_kind=$1 AND account_id=$2 AND academic_year=$3 AND practiced_at >= $4 AND practiced_at < $5 AND practiced_at <= $6
